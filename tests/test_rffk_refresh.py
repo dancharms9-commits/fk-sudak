@@ -236,6 +236,110 @@ class RffkRefreshTests(unittest.TestCase):
         self.assertEqual(result, self.old)
 
 
+class HistoricalProtocolRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.old = baseline()
+        cls.incoming = candidate(cls.old)
+        cls.key = "2026|10 октября|«СТО-Газель»|дома"
+        assert cls.old["match_details"][cls.key]["id"] == "38760"
+
+    def test_missing_old_protocol_does_not_block_new_calendar(self):
+        incoming = copy.deepcopy(self.incoming)
+        incoming["match_details"][self.key] = {
+            "status": "unavailable", "goals": [], "venue": ""
+        }
+        result = refresh(self.old, incoming)
+        self.assertEqual(result["match_details"][self.key],
+                         self.old["match_details"][self.key])
+        match = next(m for m in result["championship"]["calendar"]["matches"]
+                     if m["id"] == MATCH)
+        self.assertEqual((match["status"], match["home_score"], match["away_score"]),
+                         ("finished", 1, 4))
+        build.validate(result, self.old)
+
+    def renamed_candidate(self):
+        incoming = copy.deepcopy(self.incoming)
+        new_key = self.key.replace("«СТО-Газель»", "ФК «СТО-Газель»")
+        raw = incoming["match_details"].pop(self.key)
+        raw["away"] = "ФК «СТО-Газель»"
+        incoming["match_details"][new_key] = raw
+        for row in incoming["res"]:
+            if parser.match_key(row) == self.key:
+                row[1] = "ФК «СТО-Газель»"
+        for match in incoming["championship"]["calendar"]["matches"]:
+            if match.get("source_id") == "38760":
+                match["club_match_key"] = new_key
+        return incoming, new_key
+
+    def test_official_club_rename_keeps_protocol_and_fresh_calendar(self):
+        incoming, new_key = self.renamed_candidate()
+        result = refresh(self.old, incoming)
+        self.assertNotIn(self.key, result["match_details"])
+        self.assertEqual(result["match_details"][new_key], incoming["match_details"][new_key])
+        self.assertEqual(result["championship"]["calendar"], incoming["championship"]["calendar"])
+        self.assertEqual(result["platform"]["matchesById"][MATCH]["awayScore"], 4)
+        build.validate(result, self.old)
+        restored = build.choose_baseline(SEED, self.old, result)
+        self.assertEqual(restored["match_details"], result["match_details"])
+
+    def test_renamed_incomplete_protocol_recovers_verified_events(self):
+        incoming, new_key = self.renamed_candidate()
+        incoming["match_details"][new_key].update(status="unavailable", events=[], events_complete=False)
+        result = refresh(self.old, incoming)
+        expected = copy.deepcopy(self.old["match_details"][self.key])
+        expected["away"] = "ФК «СТО-Газель»"
+        self.assertEqual(result["match_details"][new_key], expected)
+        self.assertEqual(result["platform"]["matchesById"][MATCH]["awayScore"], 4)
+        build.validate(result, self.old)
+
+    def test_rename_cannot_bypass_id_score_or_uniqueness(self):
+        for mode in ("wrong_id", "wrong_score", "duplicate", "wrong_team"):
+            with self.subTest(mode=mode):
+                incoming, new_key = self.renamed_candidate()
+                raw = incoming["match_details"][new_key]
+                if mode == "wrong_id":
+                    raw["id"] = "99999"
+                elif mode == "wrong_score":
+                    raw["away_score"] = 99
+                elif mode == "duplicate":
+                    incoming["match_details"][self.key] = copy.deepcopy(self.old["match_details"][self.key])
+                else:
+                    raw["away"] = "Другая команда"
+                build.retain_confirmed_match_protocols(incoming, self.old)
+                with self.assertRaisesRegex(build.InvalidData, "Lost published match protocol"):
+                    build.validate(incoming, self.old)
+
+    def test_truncated_events_restore_complete_protocol(self):
+        incoming = copy.deepcopy(self.incoming)
+        incoming["match_details"][self.key]["events"] = []
+        incoming["match_details"][self.key]["events_complete"] = False
+        result = refresh(self.old, incoming)
+        self.assertEqual(result["match_details"][self.key],
+                         self.old["match_details"][self.key])
+
+    def test_conflicting_official_id_is_not_silently_restored(self):
+        incoming = copy.deepcopy(self.incoming)
+        incoming["match_details"][self.key] = {
+            "status": "unavailable", "id": "99999"
+        }
+        build.retain_confirmed_match_protocols(incoming, self.old)
+        self.assertEqual(incoming["match_details"][self.key]["id"], "99999")
+
+    def test_changed_score_is_not_silently_restored(self):
+        incoming = copy.deepcopy(self.incoming)
+        for row in incoming["res"]:
+            if parser.match_key(row) == self.key:
+                row[2] = 99
+                break
+        else:
+            self.fail("Не найден исходный результат")
+        incoming["match_details"][self.key] = {"status": "unavailable"}
+        build.retain_confirmed_match_protocols(incoming, self.old)
+        self.assertEqual(incoming["match_details"][self.key]["status"],
+                         "unavailable")
+
+
 class Round21RefreshTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
