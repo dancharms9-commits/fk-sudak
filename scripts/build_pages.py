@@ -546,6 +546,9 @@ def refresh(baseline, work, runner=subprocess.run, platform_loader=None, roster_
                 warning(f'{script} player statistics', exc,
                         f'player statistics stats_as_of={previous_stats.get("stats_as_of")}')
                 candidate["player_stats_2026"] = retain_player_stats(previous_stats, candidate["squad"])
+            # Reject complete protocol loss before optional recovery.
+            require(candidate.get("match_details") != {} or not accepted.get("match_details"),
+                    "Empty match_details would discard all previous protocols")
             retain_confirmed_match_protocols(candidate, accepted)
             if "platform" in candidate:
                 # Validate one coherent snapshot, rather than accepting new
