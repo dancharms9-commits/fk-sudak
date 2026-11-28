@@ -177,7 +177,8 @@ def validate(data, previous=None):
             for key, old in previous["match_details"].items():
                 section = f'club.match_details[{key}] source_id={old.get("id")}'
                 if old["status"] == "available":
-                    new = details.get(key, {})
+                    successor = protocol_successor_key(data, previous, key, old)
+                    new = details.get(successor, {})
                     require(new.get("status") == "available" and new.get("id") == old.get("id"),
                             "Lost published match protocol")
                     for field in ("venue", "time", "competition", "round", "lineups"):
@@ -347,6 +348,171 @@ def refresh_summary(previous, data):
           f'previousLastVerifiedAt={previous["championship"]["calendar"].get("updated")}')
 
 
+def protocol_successor_key(candidate, previous, key, old):
+    """Resolve a renamed legacy key only using a unique, confirmed source ID.
+
+    Club names are display labels. The official season match ID, team IDs,
+    date, result and home/away orientation must still identify the same match.
+    """
+    details = candidate["match_details"]
+    source_id = old.get("id")
+    if not isinstance(source_id, str) or not source_id.isdigit():
+        return None
+    matching = [(k, v) for k, v in details.items()
+                if isinstance(v, dict) and v.get("id") == source_id]
+    if key in details:
+        # Same-key missing IDs are handled by the existing recovery path.
+        if any(k != key for k, _ in matching):
+            return None
+        return key
+    if len(matching) != 1:
+        return None
+    new_key, fresh = matching[0]
+    fields = ("id", "source_url", "date", "home_score", "away_score")
+    if any(fresh.get(f) != old.get(f) for f in fields):
+        return None
+    if old.get("source_url") != f"https://rffk-roo.ru/matches/{source_id}/":
+        return None
+
+    def club_label(value):
+        return re.sub(r"^фк\s+", "", re.sub(r'[«»"“”]', "", str(value or "")).strip().casefold()).strip()
+
+    if any(not club_label(old.get(f)) or club_label(old.get(f)) != club_label(fresh.get(f))
+           for f in ("home", "away")):
+        return None
+
+    def official_match(snapshot):
+        rows = [m for m in snapshot["championship"]["calendar"]["matches"]
+                if m.get("source_id") == source_id]
+        if len(rows) != 1:
+            return None
+        return rows[0]
+
+    before, after = official_match(previous), official_match(candidate)
+    if not before or not after or before.get("status") != "finished":
+        return None
+    stable = ("id", "round_id", "home_id", "away_id", "source_id",
+              "source_url", "date", "status", "home_score", "away_score")
+    if any(before.get(f) != after.get(f) for f in stable):
+        return None
+    if any(after.get(f) != old.get(f) for f in ("date", "home_score", "away_score", "source_url")):
+        return None
+    if "141" not in (after.get("home_id"), after.get("away_id")):
+        return None
+    home = after["home_id"] == "141"
+    orientation = "дома" if home else "в гостях"
+    score = [old["home_score"], old["away_score"]]
+    if not home:
+        score.reverse()
+    for snapshot, legacy_key, detail in ((previous, key, old), (candidate, new_key, fresh)):
+        rows = [r for r in snapshot["res"] if isinstance(r, list) and len(r) >= 6
+                and f"2026|{r[0]}|{r[1]}|{r[5]}" == legacy_key]
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if (row[5] != orientation or row[2:4] != score
+                or club_label(row[1]) != club_label(detail.get("away" if home else "home"))):
+            return None
+    if key.split("|")[1] != new_key.split("|")[1]:
+        return None
+    return new_key
+
+
+def retain_confirmed_match_protocols(candidate, previous):
+    """Restore a verified protocol when the optional source response loses it.
+
+    Never combine two matches: the match key, score, teams and any fresh
+    official identity must agree with the previously confirmed result.
+    """
+    details = candidate.get("match_details")
+    previous_details = previous.get("match_details", {})
+    if not isinstance(details, dict) or not isinstance(previous_details, dict):
+        return
+
+    def result_rows(snapshot):
+        return {
+            f"2026|{row[0]}|{row[1]}|{row[5]}": row
+            for row in snapshot.get("res", [])
+            if isinstance(row, list) and len(row) >= 6
+        }
+
+    def normalized(name):
+        return "".join(c for c in str(name or "").casefold() if c.isalnum())
+
+    old_results = result_rows(previous)
+    new_results = result_rows(candidate)
+
+    for key, old in previous_details.items():
+        if not isinstance(old, dict) or old.get("status") != "available":
+            continue
+        successor = protocol_successor_key(candidate, previous, key, old)
+        if successor is None and key not in details and key in new_results:
+            # Missing optional record at the unchanged legacy key: retain only
+            # if no conflicting copy of the official ID exists elsewhere.
+            if any(isinstance(v, dict) and v.get("id") == old.get("id")
+                   for v in details.values()):
+                continue
+            successor = key
+        if successor is None:
+            continue
+        renamed = successor != key
+        before, current = old_results.get(key), new_results.get(successor)
+        if before is None or current is None or current[2:4] != before[2:4]:
+            continue
+        if current[5] not in ("дома", "в гостях"):
+            continue
+        home_match = current[5] == "дома"
+        opponent = old.get("away" if home_match else "home")
+        our_team = old.get("home" if home_match else "away")
+        if not renamed and normalized(opponent) != normalized(current[1]):
+            continue
+        if normalized(our_team) != "фксудак":
+            continue
+        expected_score = ((current[2], current[3]) if home_match
+                          else (current[3], current[2]))
+        if (old.get("home_score"), old.get("away_score")) != expected_score:
+            continue
+
+        fresh = details.get(successor, {})
+        if not isinstance(fresh, dict):
+            continue
+        # When the official site supplies a different ID or match identity,
+        # do not silently restore: the regular validator must reject it.
+        identity = ("id", "source_url", "date", "home", "away",
+                    "home_score", "away_score")
+        if any(fresh.get(field) not in (None, "", old.get(field))
+               for field in identity if not renamed or field not in ("home", "away")):
+            continue
+        if any(other_key != successor and isinstance(value, dict)
+               and value.get("id") == old.get("id")
+               for other_key, value in details.items()):
+            continue
+
+        missing_field = any(old.get(field) and not fresh.get(field)
+                            for field in ("venue", "time", "competition", "round", "lineups"))
+        truncated_list = any(old.get(field) and
+                             (not isinstance(fresh.get(field), list)
+                              or len(fresh[field]) < len(old[field]))
+                             for field in ("goals", "events"))
+        incomplete = (old.get("events_complete") is True
+                      and fresh.get("events_complete") is not True)
+        if (fresh.get("status") != "available"
+                or missing_field or truncated_list or incomplete):
+            retained = copy.deepcopy(old)
+            if renamed:
+                # Only display labels change; keep the entire verified payload.
+                retained.update(home=fresh["home"], away=fresh["away"])
+            details[successor] = retained
+            for match in candidate["championship"]["calendar"]["matches"]:
+                if (match.get("source_id") == old.get("id")
+                        and match.get("date") == old.get("date")
+                        and [match.get("home_score"), match.get("away_score")] ==
+                            [old.get("home_score"), old.get("away_score")]):
+                    match["club_match_key"] = successor
+            print(f"RFFK: retained confirmed historical protocol "
+                  f"source_id={old.get('id')} key={successor}")
+
+
 def refresh(baseline, work, runner=subprocess.run, platform_loader=None, roster_loader=None, match_loader=None):
     """Run existing parsers in isolation; promote only validated snapshots."""
     accepted = copy.deepcopy(baseline)
@@ -380,6 +546,7 @@ def refresh(baseline, work, runner=subprocess.run, platform_loader=None, roster_
                 warning(f'{script} player statistics', exc,
                         f'player statistics stats_as_of={previous_stats.get("stats_as_of")}')
                 candidate["player_stats_2026"] = retain_player_stats(previous_stats, candidate["squad"])
+            retain_confirmed_match_protocols(candidate, accepted)
             if "platform" in candidate:
                 # Validate one coherent snapshot, rather than accepting new
                 # legacy matches with the previous platform until a later step.
