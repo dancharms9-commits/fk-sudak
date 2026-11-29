@@ -209,7 +209,8 @@ def parse_match_protocol(html, expected, rosters=None, checked_at=None,
         score = (parsed['homeScore'], parsed['awayScore'])
     goals_complete = False
     if score is not None:
-        goals_complete = (parsed['status'] in {'finished', 'technical'}
+        # Awarded goals are not goals scored on the field. Keep only source events.
+        goals_complete = (parsed['status'] == 'finished'
                           and sum(1 for goal in goals if goal['side'] == 'home') == score[0]
                           and sum(1 for goal in goals if goal['side'] == 'away') == score[1])
         if not goals_complete:
@@ -255,6 +256,8 @@ def parse_match_protocol(html, expected, rosters=None, checked_at=None,
         'goals': goals,
         'events': events,
         'lineups': None,
+        **({'disciplinaryDecision': parsed['disciplinaryDecision']}
+           if 'disciplinaryDecision' in parsed else {}),
     }
     return record, event_issues
 

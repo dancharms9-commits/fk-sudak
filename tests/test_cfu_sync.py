@@ -371,6 +371,85 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertEqual(value['calendar'], old['calendar'])
                 self.assertEqual(value['details'], old['details'])
 
+    def _award_client(self, note=True, score=(0, 3), team='ФК "Таврия"', note_score=None):
+        client = OfficialFixtureClient()
+        client.score(18767, *score)
+        if note:
+            url = f'{sync.BASE}/matches/premier-leagueCFU/match_18767/'
+            page = BeautifulSoup(client.pages[url], 'html.parser')
+            block = page.new_tag('div')
+            stated = note_score or score
+            block.string = (f'Примечание. {team} присуждено техническое поражение '
+                            f'со счетом {stated[0]}:{stated[1]} согласно решению КДК '
+                            '(протокол №33 от 11.11.2026 г.)')
+            page.select_one('.matchesDetails').append(block)
+            client.pages[url] = str(page)
+        return client
+
+    def test_verified_kdk_award_updates_finished_match_and_survives_restore(self):
+        old = sync.refresh(baseline(), NOW, OfficialFixtureClient(), ROSTERS)
+        key = 'cfu:match:18767'
+        client = self._award_client()
+        corrected = sync.refresh(old, NOW + timedelta(days=1), client, ROSTERS, force=True)
+        self.assertIsNone(corrected['sync']['error'])
+        match = corrected['calendar']['matchesById'][key]
+        detail = corrected['details']['matchesById'][key]
+        self.assertEqual((match['homeScore'], match['awayScore'], match['status']), (0, 3, 'technical'))
+        self.assertEqual(detail['disciplinaryDecision']['protocolNumber'], '33')
+        self.assertEqual(detail['disciplinaryDecision']['losingTeamId'], match['homeTeamId'])
+        self.assertFalse(detail['goalsComplete'])
+        self.assertEqual(detail['goals'], old['details']['matchesById'][key]['goals'])
+        self.assertEqual(len(client.calls), 5)
+        self.assertEqual(sync.choose_state(old, corrected), corrected)
+        repeat = sync.refresh(corrected, NOW + timedelta(days=2), self._award_client(), ROSTERS, force=True)
+        self.assertIsNone(repeat['sync']['error'])
+        self.assertEqual(repeat['details']['matchesById'][key], detail)
+        self.assertEqual(sync.choose_state(old, corrected, repeat), repeat)
+        rollback = copy.deepcopy(old)
+        rollback['sync']['lastAttemptAt'] = (NOW + timedelta(days=3)).isoformat()
+        with self.assertRaisesRegex(ValueError, 'rollback'):
+            sync.choose_state(corrected, rollback)
+        stale = sync.refresh(corrected, NOW + timedelta(days=3), OfficialFixtureClient(), ROSTERS, force=True)
+        self.assertIsNotNone(stale['sync']['error'])
+        self.assertEqual(stale['calendar'], corrected['calendar'])
+
+    def test_away_technical_loss_can_be_worded_from_losing_team_perspective(self):
+        old = sync.refresh(baseline(), NOW, OfficialFixtureClient(), ROSTERS)
+        client = self._award_client(score=(3, 0), team='ФК "Заречное"', note_score=(0, 3))
+        updated = sync.refresh(old, NOW + timedelta(days=1), client, ROSTERS, force=True)
+        self.assertIsNone(updated['sync']['error'])
+        self.assertEqual(updated['calendar']['matchesById']['cfu:match:18767']['status'], 'technical')
+        self.assertEqual(sync.choose_state(old, updated), updated)
+
+    def test_changed_confirmed_score_without_matching_kdk_proof_is_rejected(self):
+        old = sync.refresh(baseline(), NOW, OfficialFixtureClient(), ROSTERS)
+        for client in (self._award_client(note=False),
+                       self._award_client(team='ФК "Заречное"'),
+                       self._award_client(score=(1, 3))):
+            with self.subTest(client=client):
+                bad = sync.refresh(old, NOW + timedelta(days=1), client, ROSTERS, force=True)
+                self.assertIsNotNone(bad['sync']['error'])
+                self.assertEqual(bad['calendar'], old['calendar'])
+                self.assertEqual(bad['details'], old['details'])
+
+    def test_legacy_conflict_gets_one_immediate_retry_without_repeating_slot(self):
+        old = sync.refresh(baseline(), NOW, OfficialFixtureClient(), ROSTERS)
+        old['sync'].pop('disciplinaryPolicyVersion', None)
+        old['sync']['error'] = 'InvalidCfuData: CFU confirmed calendar conflict: cfu:match:18767'
+        now = NOW + timedelta(minutes=5)
+        repaired = sync.refresh(old, now, self._award_client(), ROSTERS)
+        self.assertIsNone(repaired['sync']['error'])
+        self.assertEqual(repaired['sync']['disciplinaryPolicyVersion'], 1)
+        self.assertEqual(repaired['calendar']['matchesById']['cfu:match:18767']['status'], 'technical')
+        no_requests = Mock()
+        self.assertEqual(sync.refresh(repaired, now + timedelta(minutes=5), no_requests), repaired)
+        no_requests.get.assert_not_called()
+        failed = sync.refresh(old, now, self._award_client(note=False), ROSTERS)
+        self.assertIsNotNone(failed['sync']['error'])
+        self.assertEqual(failed['sync']['disciplinaryPolicyVersion'], 1)
+        self.assertEqual(sync.refresh(failed, now + timedelta(minutes=5), no_requests), failed)
+        no_requests.get.assert_not_called()
+
     def test_network_failure_keeps_last_good_and_failure_is_checkpointable(self):
         client = Mock()
         client.get.side_effect = requests.Timeout('network')

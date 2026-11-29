@@ -85,6 +85,66 @@ def normalize_name(value):
     return re.sub(r'\s+', ' ', value).strip().casefold()
 
 
+# A disciplinary award is not an ordinary correction to a played score.
+_AWARD_NOTE = re.compile(
+    r'примечание\s*[.:]?\s*(?P<team>[^.!?]{1,120}?)\s+'
+    r'присуждено\s+техническое\s+поражение\s+со\s+сч[её]том\s+'
+    r'(?P<home>\d+)\s*:\s*(?P<away>\d+)\s+согласно\s+решению\s+КДК\s*'
+    r'\(\s*протокол\s*№\s*(?P<number>[1-9]\d*)\s+от\s+'
+    r'(?P<date>\d{1,2}\.\d{1,2}\.\d{4})\s*(?:г\.?)?\s*\)', re.I)
+
+
+def disciplinary_note(text, match_date):
+    """Recognize only explicit, numbered KDK technical-loss decisions."""
+    if not isinstance(text, str) or not isinstance(match_date, str):
+        return None
+    hits = list(_AWARD_NOTE.finditer(' '.join(text.split())))
+    if len(hits) != 1:
+        return None
+    hit = hits[0]
+    score = (int(hit['home']), int(hit['away']))
+    if score not in ((0, 3), (3, 0)):
+        return None
+    try:
+        decision_date = datetime.strptime(hit['date'], '%d.%m.%Y').date()
+        if decision_date < datetime.strptime(match_date, '%Y-%m-%d').date():
+            return None
+    except ValueError:
+        return None
+    return {'note': hit.group(), 'teamLabel': hit['team'].strip(),
+            'protocolNumber': hit['number'], 'decisionDate': decision_date.isoformat(),
+            'score': list(score)}
+
+
+def award_score_matches(note_score, score):
+    # The decision may state a loss from the punished club's perspective (0:3)
+    # even when that club is away. The named club must still be the loser.
+    return (score in ([0, 3], [3, 0]) and
+            (note_score == score or (score == [3, 0] and note_score == [0, 3])))
+
+
+def valid_disciplinary_decision(record):
+    """Validate persisted proof without interpreting match names as identities."""
+    decision = record.get('disciplinaryDecision')
+    if not isinstance(decision, dict) or record.get('status') != 'technical':
+        return False
+    parsed = disciplinary_note(decision.get('note'), record.get('date'))
+    if parsed is None or any(decision.get(k) != v for k, v in parsed.items()):
+        return False
+    score = [record.get('homeScore'), record.get('awayScore')]
+    if not award_score_matches(parsed['score'], score):
+        return False
+    losing_id = record.get('homeTeamId' if score == [0, 3] else 'awayTeamId')
+    try:
+        from datetime import timedelta, timezone
+        checked_date = timestamp(record.get('checkedAt')).astimezone(timezone(timedelta(hours=3))).date()
+        if datetime.fromisoformat(parsed['decisionDate']).date() > checked_date:
+            return False
+    except (ValueError, TypeError):
+        return False
+    return bool(losing_id) and decision.get('losingTeamId') == losing_id
+
+
 def _team(team_id, team):
     require(team_id.startswith('cfu:team:'), 'Team id must use the cfu namespace')
     require(team.get('teamId') == team_id, 'Team key mismatch')

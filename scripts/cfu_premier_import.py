@@ -29,7 +29,7 @@ from scripts.cfu_premier_schema import (
     BASE, CALENDAR_URL, COMPETITION_KEY, COMPETITION_NAME, COMPETITION_URL,
     CRAWL_DELAY_SECONDS, ROBOTS_URL, SEASON, TABLE_URL, TEAMS_URL,
     InvalidCfuData, normalize_name, official_match_number, official_team_slug,
-    require, timestamp, validate_snapshot,
+    require, timestamp, validate_snapshot, disciplinary_note, award_score_matches,
 )
 
 MONTHS = {
@@ -349,6 +349,23 @@ def parse_match_page(html, season=SEASON):
     label = details.select_one('.labelRow .label')
     status_label = label.get_text(' ', strip=True) if label else None
     status = STATUS_LABELS.get(status_label.casefold().replace('ё', 'е')) if status_label else None
+    decision = None
+    if status == 'finished':
+        proof = disciplinary_note(details.get_text(' ', strip=True), published_date)
+        if proof and award_score_matches(proof['score'], [home_score, away_score]):
+            def label_key(value):
+                return ''.join(c for c in value.casefold().replace('ё', 'е') if c.isalnum())
+
+            def labels(link):
+                return {label_key(node.get_text(' ', strip=True))
+                        for node in link.select('.full, .short')} or {
+                            label_key(link.get_text(' ', strip=True))}
+
+            losing, winner = (home, away) if home_score == 0 else (away, home)
+            name = label_key(proof['teamLabel'])
+            if name in labels(losing) and name not in labels(winner):
+                decision = {**proof, 'losingTeamId': f'cfu:team:{home_slug if home_score == 0 else away_slug}'}
+                status, status_label = 'technical', 'Техническое поражение (решение КДК)'
     spans = meta.find_all('span', recursive=False)
     venue = spans[1].get_text(' ', strip=True) if len(spans) > 1 else None
     return {
@@ -362,6 +379,7 @@ def parse_match_page(html, season=SEASON):
         'venue': venue,
         'status': status,
         'statusLabel': status_label,
+        **({'disciplinaryDecision': decision} if decision is not None else {}),
     }
 
 

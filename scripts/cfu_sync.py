@@ -20,14 +20,14 @@ from scripts import cfu_premier_import as calendar_import
 from scripts import cfu_match_details as protocol_import
 from scripts.cfu_premier_schema import (
     BASE, CALENDAR_URL, TABLE_URL, TEAMS_URL, ROBOTS_URL, CRAWL_DELAY_SECONDS,
-    require, timestamp, validate_snapshot,
+    require, timestamp, validate_snapshot, valid_disciplinary_decision,
 )
 from scripts.cfu_match_details_schema import validate_match_details
 
 PUBLIC_STATE = 'cfu-sync-2026.json'
 CALENDAR_FILE = 'cfu-premier-2026.json'
 DETAILS_FILE = 'cfu-premier-match-details-2026.json'
-FINAL = {'finished', 'technical'}  # immutable, confirmed played results
+FINAL = {'finished', 'technical'}  # immutable except a verified disciplinary award
 CLOSED = FINAL | {'cancelled'}
 LABELLED = CLOSED | {'postponed'}
 IDENTITY = ('sourceMatchId', 'sourceUrl', 'homeTeamId', 'awayTeamId', 'round', 'circle')
@@ -88,6 +88,16 @@ def revision(state):
         state['sync'].get('lastAttemptAt')) if value)
 
 
+def verified_award_transition(before, after, proof):
+    """A played result may become a technical loss only with matching KDK proof."""
+    if (before.get('status') != 'finished' or after.get('status') != 'technical'
+            or not isinstance(proof, dict) or not valid_disciplinary_decision(proof)):
+        return False
+    stable = ('sourceMatchId', 'sourceUrl', 'homeTeamId', 'awayTeamId', 'round', 'date', 'time')
+    return (all(before.get(f) == after.get(f) == proof.get(f) for f in stable)
+            and all(after.get(f) == proof.get(f) for f in FACTS))
+
+
 def choose_state(*candidates):
     candidates = [validate_state(value) for value in candidates if value is not None]
     newest = max(candidates, key=revision)
@@ -98,14 +108,20 @@ def choose_state(*candidates):
             after = newest['calendar']['matchesById'][key]
             require(all(before[f] == after[f] for f in IDENTITY), f'CFU identity rollback: {key}')
             if before['status'] in FINAL:
-                require(all(before[f] == after[f] for f in FACTS), f'CFU confirmed result rollback: {key}')
+                require(all(before[f] == after[f] for f in FACTS)
+                        or verified_award_transition(before, after, newest['details']['matchesById'].get(key)),
+                        f'CFU confirmed result rollback: {key}')
         require(set(old['details']['matchesById']) <= set(newest['details']['matchesById']),
                 'Lost saved CFU protocols')
         for key, detail in old['details']['matchesById'].items():
             if detail['status'] in FINAL:
                 updated = newest['details']['matchesById'][key]
-                require(all(detail[field] == updated[field] for field in FACTS),
+                require(all(detail[field] == updated[field] for field in FACTS)
+                        or verified_award_transition(detail, updated, updated),
                         f'CFU verified protocol rollback: {key}')
+            if detail.get('disciplinaryDecision') is not None:
+                require(updated.get('disciplinaryDecision') == detail['disciplinaryDecision'],
+                        f'CFU disciplinary proof rollback: {key}')
     return copy.deepcopy(newest)
 
 
@@ -238,11 +254,18 @@ def refresh(state, now=None, client=None, rosters=None, force=False):
     validate_state(state)
     now = now or datetime.now(timezone.utc)
     slot = due_slot(state, now)
-    if slot is None and not force:
+    # Retry a pre-fix calendar conflict once even if its slot was consumed.
+    # Persist the policy version on success AND failure.
+    old_sync = state['sync']
+    repair_retry = (old_sync.get('disciplinaryPolicyVersion') != 1
+                    and (old_sync.get('error') or '').startswith(
+                        'InvalidCfuData: CFU confirmed calendar conflict:'))
+    if slot is None and not force and not repair_retry:
         return copy.deepcopy(state)
     result = copy.deepcopy(state)
     sync = result['sync']
-    sync.update(lastSlot=slot or now.isoformat(), lastAttemptAt=now.isoformat(), error=None)
+    sync.update(lastSlot=slot or now.isoformat(), lastAttemptAt=now.isoformat(), error=None,
+                disciplinaryPolicyVersion=1)
     previous = state['calendar']
     today = now.astimezone(SCHEDULER_TZ).date().isoformat()
     start = timestamp(previous['sourceMetadata']['sections']['calendar']['checkedAt']).astimezone(SCHEDULER_TZ).date().isoformat()
@@ -265,9 +288,16 @@ def refresh(state, now=None, client=None, rosters=None, force=False):
             after = candidate['matchesById'][key]
             require(all(before[f] == after[f] for f in IDENTITY), f'CFU fixture identity conflict: {key}')
             if before['status'] in FINAL:
-                require(all(before[f] == after[f] for f in ('date', 'time', 'homeScore', 'awayScore')),
+                require(all(before[f] == after[f] for f in ('date', 'time')),
                         f'CFU confirmed calendar conflict: {key}')
-                after['status'], after['statusLabel'] = before['status'], before['statusLabel']
+                if any(before[f] != after[f] for f in ('homeScore', 'awayScore')):
+                    require(before['status'] == 'finished' and
+                            (after['homeScore'], after['awayScore']) in ((0, 3), (3, 0)),
+                            f'CFU confirmed calendar conflict: {key}')
+                    # Calendar alone is insufficient; verify the numbered KDK award.
+                    targets.add(key)
+                else:
+                    after['status'], after['statusLabel'] = before['status'], before['statusLabel']
             # Changed scores/dates need targeted verification even when the
             # publication caught up after a missed matchday job.
             elif any(before[f] != after[f] for f in ('date', 'time', 'homeScore', 'awayScore')):
@@ -295,7 +325,8 @@ def refresh(state, now=None, client=None, rosters=None, force=False):
             record, _ = protocol_import.parse_match_protocol(html, expected, rosters, checked,
                                                              protocol_import._source_digest(html))
             if old_detail and old_detail['status'] in FINAL:
-                require(all(old_detail[field] == record[field] for field in FACTS),
+                require(all(old_detail[field] == record[field] for field in FACTS)
+                        or verified_award_transition(old_detail, record, record),
                         f'CFU confirmed protocol conflict: {key}')
             if record['status'] in {'finished', 'technical'}:
                 require(record['homeScore'] is not None and expected['homeScore'] is not None,
@@ -304,6 +335,7 @@ def refresh(state, now=None, client=None, rosters=None, force=False):
             expected['status'], expected['statusLabel'] = record['status'], record['statusLabel']
             added = protocol_import.build_snapshot(candidate, rosters, {key: html}, {key: checked},
                                                    retrieval='direct_http_matchday')
+            require(key in added['matchesById'], f'CFU verified protocol missing: {key}')
             details = _merge_protocols(details, added, candidate)
             if record['status'] not in CLOSED and (not expected.get('date') or expected['date'] <= today):
                 pending.add(key)
@@ -321,7 +353,8 @@ def refresh(state, now=None, client=None, rosters=None, force=False):
         # Preserve ALL football facts on conflicts/errors; keep retry state in
         # the same deployed/checkpointed bundle so hourly reruns do not hammer CFU.
         result = copy.deepcopy(state)
-        result['sync'].update(lastSlot=sync['lastSlot'], lastAttemptAt=sync['lastAttemptAt'])
+        result['sync'].update(lastSlot=sync['lastSlot'], lastAttemptAt=sync['lastAttemptAt'],
+                              disciplinaryPolicyVersion=1)
         result['sync'].update(pending=sorted(targets | set(state['sync']['pending'])),
                               error=f'{type(exc).__name__}: {exc}')
         print(f'::warning::CFU sync: {result["sync"]["error"]}; last-good snapshot retained')

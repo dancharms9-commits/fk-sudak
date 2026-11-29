@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 from scripts.cfu_premier_schema import (
     BASE, COMPETITION_KEY, COMPETITION_URL, CRAWL_DELAY_SECONDS, MATCH_STATUS,
-    ROBOTS_URL, SEASON, official_match_number, validate_snapshot,
+    ROBOTS_URL, SEASON, official_match_number, validate_snapshot, valid_disciplinary_decision,
 )
 from scripts.cfu_premier_roster_schema import validate_rosters
 
@@ -183,6 +183,9 @@ def _detail(match_id, detail, calendar, rosters):
             'Invalid protocol status')
     require(detail.get('statusLabel') is None or isinstance(detail['statusLabel'], str),
             'Invalid protocol status label')
+    if 'disciplinaryDecision' in detail:
+        require(valid_disciplinary_decision(detail), 'Invalid CFU disciplinary decision')
+        require(not detail.get('goalsComplete'), 'Awarded goals must not be treated as played goals')
     require(detail.get('coverage') in COVERAGE, 'Invalid protocol coverage')
     missing = detail.get('missingSections')
     require(isinstance(missing, list) and len(missing) == len(set(missing))

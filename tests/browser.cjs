@@ -31,6 +31,8 @@ const server=http.createServer((req,res)=>{
   try{
     const errors=[];
     let context=await browser.newContext({serviceWorkers:"block"});
+    // Use the same fixture date as home-dashboard.browser.cjs, even after the season ends.
+    await context.addInitScript(()=>{Date.now=()=>Date.parse("2026-11-04T12:00:00Z")});
     let page=await context.newPage();
     page.on('pageerror',e=>errors.push(e.message));
     let navigation=0;
