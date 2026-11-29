@@ -2407,6 +2407,34 @@ function cfuMatchProtocolVerified(match,detail){
     (detail.homeScore!==match.homeScore||detail.awayScore!==match.awayScore))return null;
   return detail;
 }
+// A confirmed result is immutable except for the same verified KDK award
+// accepted by the server. Keep the calendar and protocol in one transaction.
+function validCfuDisciplinaryDecision(detail){
+  const proof=detail?.disciplinaryDecision;
+  if(!proof||typeof proof.note!=='string'||detail.status!=='technical'||detail.goalsComplete!==false)return false;
+  const score=[detail.homeScore,detail.awayScore];
+  if(!((score[0]===0&&score[1]===3)||(score[0]===3&&score[1]===0)))return false;
+  const hits=[...proof.note.replace(/\s+/g,' ').matchAll(/примечание\s*[.:]?\s*(?<team>[^.!?]{1,120}?)\s+присуждено\s+техническое\s+поражение\s+со\s+сч[её]том\s+(?<home>\d+)\s*:\s*(?<away>\d+)\s+согласно\s+решению\s+КДК\s*\(\s*протокол\s*№\s*(?<number>[1-9]\d*)\s+от\s+(?<date>\d{1,2}\.\d{1,2}\.\d{4})\s*(?:г\.?)?\s*\)/giu)];
+  if(hits.length!==1)return false;
+  const hit=hits[0].groups;
+  if(hit.team.trim()!==proof.teamLabel||hit.number!==proof.protocolNumber||
+    +hit.home!==score[0]||+hit.away!==score[1]||!Array.isArray(proof.score)||
+    proof.score.length!==2||proof.score[0]!==score[0]||proof.score[1]!==score[1])return false;
+  const [day,month,year]=hit.date.split('.').map(Number);
+  const date=new Date(Date.UTC(year,month-1,day));
+  if(!Number.isFinite(date.getTime())||date.getUTCDate()!==day||date.getUTCMonth()!==month-1||date.getUTCFullYear()!==year)return false;
+  const decisionDate=date.toISOString().slice(0,10),checked=Date.parse(detail.checkedAt);
+  if(decisionDate!==proof.decisionDate||!/^\d{4}-\d{2}-\d{2}$/.test(detail.date||'')||
+    decisionDate<detail.date||!Number.isFinite(checked)||decisionDate>new Date(checked+10800000).toISOString().slice(0,10))return false;
+  const loser=score[0]===0?detail.homeTeamId:detail.awayTeamId;
+  return !!loser&&proof.losingTeamId===loser;
+}
+function cfuVerifiedAwardTransition(before,after,detail){
+  if(before?.status!=='finished'||after?.status!=='technical'||!validCfuDisciplinaryDecision(detail))return false;
+  const identity=['matchId','sourceMatchId','sourceUrl','homeTeamId','awayTeamId','round','date','time'];
+  return identity.every(f=>before[f]===after[f]&&after[f]===detail[f])&&
+    ['homeScore','awayScore','status'].every(f=>after[f]===detail[f]);
+}
 function validCfuMatchDetails(snapshot,calendar=CFU_PREMIER){
   try{
     if(!snapshot||typeof snapshot!=='object'||Array.isArray(snapshot))return false;
@@ -2439,6 +2467,7 @@ function validCfuMatchDetails(snapshot,calendar=CFU_PREMIER){
       if(!['schedule','result','events','full'].includes(detail.coverage))return false;
       if(!Array.isArray(detail.missingSections)||!Array.isArray(detail.goals)||!Array.isArray(detail.events))return false;
       if(typeof detail.goalsComplete!=='boolean'||typeof detail.eventsComplete!=='boolean')return false;
+      if(Object.hasOwn(detail,'disciplinaryDecision')&&!validCfuDisciplinaryDecision(detail))return false;
       if(typeof detail.sourceSha256!=='string'||!/^[0-9a-f]{64}$/.test(detail.sourceSha256))return false;
       if(!/^\d{4}-\d{2}-\d{2}/.test(detail.checkedAt||''))return false;
       const eventTypes=new Set(['goal','penalty','own_goal','missed_penalty','yellow','second_yellow','red','substitution','substitution_in','substitution_out']);
@@ -2644,12 +2673,15 @@ function adoptCfuBundle(bundle,persist=true){
       const next=bundle.calendar.matchesById[id];
       if(!next||['sourceMatchId','homeTeamId','awayTeamId','round'].some(f=>old[f]!==next[f]))throw Error('Конфликт идентификаторов КФС');
       if(['finished','technical'].includes(old.status)&&
-        ['date','homeScore','awayScore','status'].some(f=>old[f]!==next[f]))throw Error('Конфликт подтверждённого результата КФС');
+        ['date','homeScore','awayScore','status'].some(f=>old[f]!==next[f])&&
+        !cfuVerifiedAwardTransition(old,next,bundle.details.matchesById[id]))throw Error('Конфликт подтверждённого результата КФС');
     }
     for(const [id,old] of Object.entries(CFU_MATCH_DETAILS?.matchesById||{})){
       const next=bundle.details.matchesById[id];
       if(['finished','technical'].includes(old.status)&&
-        (!next||['date','time','homeScore','awayScore','status'].some(f=>old[f]!==next[f])))throw Error('Конфликт подтверждённого протокола КФС');
+        (!next||['date','time','homeScore','awayScore','status'].some(f=>old[f]!==next[f]))&&
+        !cfuVerifiedAwardTransition(old,next,next))throw Error('Конфликт подтверждённого протокола КФС');
+      if(old.disciplinaryDecision&&!sameJson(old.disciplinaryDecision,next?.disciplinaryDecision))throw Error('Утрачено решение КДК');
     }
   }
   const footballChanged=!unchanged&&(!sameJson(CFU_PREMIER,bundle.calendar,CFU_PROVENANCE_FIELDS)||

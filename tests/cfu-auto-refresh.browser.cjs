@@ -145,6 +145,40 @@ const server=http.createServer((req,res)=>{
     assert.equal(await page.evaluate(()=>CFU_ERROR),'');
     assert.equal(await page.locator('#nav button').count(),5);
     assert(seen.filter(url=>url.includes('cfu-sync-2026.json')).every(url=>url.includes('?v=')));
+    // A real PWA with a saved played score must adopt a verified KDK award.
+    const beforeAward=structuredClone(published),award=structuredClone(published);
+    award.sync.lastAttemptAt=new Date(revision+120000).toISOString();
+    const match=award.calendar.matchesById[key],detail=award.details.matchesById[key];
+    const corrected={homeScore:0,awayScore:3,status:'technical',statusLabel:'Техническое поражение (решение КДК)'};
+    Object.assign(match,corrected);Object.assign(detail,corrected,{goalsComplete:false});
+    detail.disciplinaryDecision={
+      note:'Примечание. ФК "Таврия" присуждено техническое поражение со счетом 0:3 согласно решению КДК (протокол №33 от 11.11.2026 г.)',
+      teamLabel:'ФК "Таврия"',protocolNumber:'33',decisionDate:'2026-11-11',score:[0,3],losingTeamId:match.homeTeamId
+    };
+    const rejected=structuredClone(award);delete rejected.details.matchesById[key].disciplinaryDecision;
+    published=rejected;await poll();
+    assert.equal(await page.locator('.cfu-center-score b').innerText(),'2:0');
+    assert.notEqual(await page.evaluate(()=>CFU_ERROR),'');
+    published=award;await poll();
+    assert.equal(await page.locator('.cfu-center-score b').innerText(),'0:3');
+    assert.equal(await page.locator('.cfu-center-status').innerText(),corrected.statusLabel);
+    assert.equal(await page.evaluate(()=>CFU_ERROR),'');
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('sudak-cfu-sync-v1')).calendar.matchesById['cfu:match:18767'].status),'technical');
+    const rollback=structuredClone(beforeAward);rollback.sync.lastAttemptAt=new Date(revision+180000).toISOString();
+    published=rollback;await poll();
+    assert.equal(await page.locator('.cfu-center-score b').innerText(),'0:3');
+    assert.notEqual(await page.evaluate(()=>CFU_ERROR),'');
+    published=award;await poll();
+    assert.equal(await page.evaluate(()=>CFU_ERROR),'');
+    // Reload with the actual saved old legacy calendar and new atomic bundle.
+    await page.evaluate(old=>{
+      localStorage.setItem('sudak-cfu-premier-v1',JSON.stringify(old.calendar));
+      localStorage.setItem('sudak-cfu-premier-match-details-v1',JSON.stringify(old.details));
+    },beforeAward);
+    await page.reload({waitUntil:'domcontentloaded'});await ready();
+    assert.equal(await page.locator('.cfu-center-score b').innerText(),'0:3');
+    assert.equal(await page.evaluate(()=>CFU_ERROR),'');
+    console.log('PASS saved CFU score accepts only verified KDK award and cannot roll back');
     assert.deepEqual(errors,[]);
     console.log('PASS atomic CFU + RFFK Pages update, official 2:0/status/table/events, stale CDN/503, real SW offline reload and online event, five tabs, no JS errors');
   }finally{await context.close();await browser.close()}
